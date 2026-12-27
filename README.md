@@ -301,3 +301,31 @@ Un backup fallito non aggiorna .last_run, quindi non blocca i tentativi successi
 
 La cartella di autobackup e esclusa dalla discovery perche contiene config.env
 (token e percorsi). Per includerla: BACKUP_SELF=true in config.env.
+
+## Web UI leggera
+
+In `webui/` è inclusa una console web **senza dipendenze esterne** (solo Python 3 stdlib + HTML/CSS/JS statici, ~15 MB RAM), pensata per Raspberry Pi.
+
+Funzionalità:
+- **Panoramica**: stato servizi, `.last_run`, spazio dischi, esecuzioni live e avvio manuale (`Avvia`, `Forza`, `Solo retention`).
+- **Destinazioni & Snapshot**: ispezione snapshot con età calcolata dal nome, rilevazione `mtime drift` e snapshot incompleti, anteprima ed esecuzione pulizia retention, eliminazione singolo snapshot.
+- **Esecuzioni & Log**: storico strutturato (`runs.jsonl` + legacy `backup.log`) e viewer log live (`backup.log` / `journalctl`).
+- **Configurazione**: editor completo di `config.env` (validato con `bash -n`, backup automatico `config.env.bak`, permessi `600`, token Telegram mascherato) + gestione timer systemd (`OnCalendar`, `Persistent`, abilita/disabilita).
+- **Diagnostica**: verifica file incompatibili con FAT/exFAT (`* ? : < > | " \`), cartelle `backups/` annidate pesanti, `DOCUMENT_PATHS` mancanti, `RSYNC_EXCLUDES` vuoto, collisioni con cron di reboot, stato `mega-cmd.service` e backup ricevuti (`backups-*`).
+
+Installazione:
+
+```bash
+bash install.sh --with-ui --ui-port 8045
+sudo python3 webui/server.py --set-password
+```
+
+Per esporre la UI via nginx solo su LAN/Tailscale (senza Tailscale Funnel pubblico), vedi `webui/nginx-backup.conf.example`.
+
+## Solo pulizia retention
+
+```bash
+sudo bash backup.sh --prune-only
+```
+
+La retention delle destinazioni `ssh` ordina per **nome snapshot** (non più per `mtime`) e verifica il codice di uscita della rimozione; sulle destinazioni `local` usa la data nel nome `${BACKUP_PREFIX}_YYYY-MM-DD_HH-MM` con fallback a `mtime`.

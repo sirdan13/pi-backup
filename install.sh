@@ -15,6 +15,8 @@
 #   bash install.sh --name NOME           # nome delle unit (default: autobackup)
 #   bash install.sh --calendar "EXPR"     # OnCalendar systemd (default: *-*-* 03:00:00)
 #   bash install.sh --no-test             # non lancia il backup di prova
+#   bash install.sh --with-ui             # installa anche la Web UI leggera
+#   bash install.sh --ui-port 8045        # porta della Web UI (default: 8045)
 # =============================================================================
 set -uo pipefail
 
@@ -27,6 +29,8 @@ UNIT_NAME="autobackup"
 CALENDAR=""
 ASSUME_YES=false
 RUN_TEST=true
+INSTALL_UI=false
+UI_PORT=8045
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -34,7 +38,9 @@ while [[ $# -gt 0 ]]; do
     --name)       UNIT_NAME="${2:?--name richiede un valore}"; shift ;;
     --calendar)   CALENDAR="${2:?--calendar richiede un valore}"; shift ;;
     --no-test)    RUN_TEST=false ;;
-    -h|--help)    sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --with-ui)    INSTALL_UI=true ;;
+    --ui-port)    UI_PORT="${2:?--ui-port richiede un valore}"; shift ;;
+    -h|--help)    sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Opzione sconosciuta: $1 (usa --help)"; exit 2 ;;
   esac
   shift
@@ -273,6 +279,46 @@ $SUDO systemctl daemon-reload || die "daemon-reload fallito."
 $SUDO systemctl enable --now "${UNIT_NAME}.timer" || die "Attivazione timer fallita."
 ok "Timer attivo"
 systemctl list-timers "${UNIT_NAME}.timer" --no-pager 2>/dev/null | sed 's/^/     /'
+
+# =============================================================================
+section "Web UI leggera (opzionale)"
+# =============================================================================
+if [[ -f "$SCRIPT_DIR/webui/server.py" ]] && command -v python3 >/dev/null 2>&1; then
+  if [[ "$INSTALL_UI" == true ]] || { [[ "$ASSUME_YES" != true ]] && ask_yn "Installare anche la Web UI leggera (${UNIT_NAME}-web.service su 127.0.0.1:${UI_PORT})?" n; }; then
+    WEB_SERVICE_FILE="$UNIT_DIR/${UNIT_NAME}-web.service"
+    WEB_CONTENT="$MARKER
+[Unit]
+Description=autobackup Web UI — console di gestione leggera
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=$SCRIPT_DIR
+Environment=HOME=$INSTALL_HOME
+Environment=AUTOBACKUP_DIR=$SCRIPT_DIR
+Environment=AUTOBACKUP_UNIT=$UNIT_NAME
+Environment=UI_HOST=127.0.0.1
+Environment=UI_PORT=$UI_PORT
+ExecStart=/usr/bin/python3 $SCRIPT_DIR/webui/server.py --host 127.0.0.1 --port $UI_PORT
+Restart=on-failure
+RestartSec=3
+Nice=10
+MemoryHigh=48M
+MemoryMax=64M
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+"
+    printf '%s' "$WEB_CONTENT" | $SUDO tee "$WEB_SERVICE_FILE" >/dev/null || die "Scrittura ${UNIT_NAME}-web.service fallita."
+    $SUDO systemctl daemon-reload || die "daemon-reload fallito."
+    $SUDO systemctl enable --now "${UNIT_NAME}-web.service" || die "Avvio ${UNIT_NAME}-web.service fallito."
+    ok "Web UI attiva su http://127.0.0.1:${UI_PORT}"
+    info "Per esporla via nginx su LAN/Tailscale vedi: $SCRIPT_DIR/webui/nginx-backup.conf.example"
+    info "Per impostare la password da CLI: sudo python3 $SCRIPT_DIR/webui/server.py --set-password"
+  fi
+fi
 
 # =============================================================================
 section "5/5 Backup di prova"

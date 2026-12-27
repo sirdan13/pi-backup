@@ -79,18 +79,25 @@ for f in "$SERVICE_FILE" "$TIMER_FILE"; do
   fi
 done
 
+WEB_SERVICE_FILE="$UNIT_DIR/${UNIT_NAME}-web.service"
+
 echo ""
 echo "  ${BOLD}Verranno rimossi:${RESET}"
-[[ -e "$TIMER_FILE"   ]] && echo "    $TIMER_FILE"
-[[ -e "$SERVICE_FILE" ]] && echo "    $SERVICE_FILE"
+[[ -e "$TIMER_FILE"       ]] && echo "    $TIMER_FILE"
+[[ -e "$SERVICE_FILE"     ]] && echo "    $SERVICE_FILE"
+[[ -e "$WEB_SERVICE_FILE" ]] && echo "    $WEB_SERVICE_FILE"
 echo "  I backup già creati nelle destinazioni NON vengono toccati."
 ask_yn "Procedere?" s || { echo "  Annullato."; exit 1; }
 
 $SUDO systemctl disable --now "${UNIT_NAME}.timer" 2>/dev/null
 $SUDO systemctl stop "${UNIT_NAME}.service" 2>/dev/null
+if [[ -e "$WEB_SERVICE_FILE" ]]; then
+  $SUDO systemctl disable --now "${UNIT_NAME}-web.service" 2>/dev/null
+  $SUDO rm -f "$WEB_SERVICE_FILE"
+fi
 $SUDO rm -f "$TIMER_FILE" "$SERVICE_FILE"
 $SUDO systemctl daemon-reload
-$SUDO systemctl reset-failed "${UNIT_NAME}.service" "${UNIT_NAME}.timer" 2>/dev/null
+$SUDO systemctl reset-failed "${UNIT_NAME}.service" "${UNIT_NAME}.timer" "${UNIT_NAME}-web.service" 2>/dev/null
 ok "Unit rimosse"
 
 if [[ -f "$SCRIPT_DIR/config.env" ]] && ask_yn "Eliminare anche config.env (contiene percorsi e token)?" n; then

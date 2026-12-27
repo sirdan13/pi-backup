@@ -1,0 +1,30 @@
+# Esempio location nginx per esporre la Web UI di autobackup su /backup/
+# SOLO su rete locale e Tailscale (NON aggiungere a Tailscale Funnel pubblico!)
+# Copia in /etc/nginx/locations-enabled/backup.conf e poi: sudo nginx -t && sudo systemctl reload nginx
+
+location = /backup {
+    absolute_redirect off;
+    return 301 /backup/;
+}
+
+location ^~ /backup/ {
+    # Consenti solo loopback, LAN privata e rete Tailscale (100.64.0.0/10)
+    allow 127.0.0.1;
+    allow ::1;
+    allow 100.64.0.0/10;
+    allow 192.168.0.0/16;
+    allow 10.0.0.0/8;
+    allow 172.16.0.0/12;
+    deny all;
+
+    proxy_pass http://127.0.0.1:8045/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Prefix /backup;
+    proxy_read_timeout 90s;
+    proxy_send_timeout 90s;
+    client_max_body_size 1M;
+}

@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex, nofollow">
+  <title>autobackup — Console</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Auth Overlay -->
+  <div id="auth-screen" class="auth-screen hidden">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-mark">AB</div>
+        <div>
+          <h1>autobackup</h1>
+          <p id="auth-host" class="muted">Console di gestione</p>
+        </div>
+      </div>
+      <h2 id="auth-title">Accedi</h2>
+      <p id="auth-subtitle" class="muted small">Inserisci la password amministratore per gestire configurazione, pianificazione e backup.</p>
+      <form id="auth-form" autocomplete="off">
+        <label for="auth-password">Password</label>
+        <input type="password" id="auth-password" name="password" required minlength="8" autocomplete="current-password" placeholder="••••••••">
+        <div id="auth-confirm-wrap" class="hidden">
+          <label for="auth-password-confirm">Conferma password</label>
+          <input type="password" id="auth-password-confirm" name="password_confirm" minlength="8" autocomplete="new-password" placeholder="Ripeti password">
+        </div>
+        <div id="auth-error" class="inline-error hidden"></div>
+        <button type="submit" id="auth-submit" class="btn btn-primary btn-block">Entra</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="app" class="app hidden">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand-mark">AB</div>
+        <div>
+          <div class="brand-title">autobackup</div>
+          <div id="sidebar-host" class="brand-sub">—</div>
+        </div>
+      </div>
+      <nav class="nav" id="nav">
+        <button class="nav-item active" data-tab="overview">
+          <span class="nav-icon">◉</span><span>Panoramica</span>
+        </button>
+        <button class="nav-item" data-tab="destinations">
+          <span class="nav-icon">▤</span><span>Destinazioni &amp; Snapshot</span>
+          <span id="badge-dests" class="nav-badge hidden">0</span>
+        </button>
+        <button class="nav-item" data-tab="runs">
+          <span class="nav-icon">≡</span><span>Esecuzioni &amp; Log</span>
+        </button>
+        <button class="nav-item" data-tab="config">
+          <span class="nav-icon">⚙</span><span>Configurazione</span>
+        </button>
+        <button class="nav-item" data-tab="diagnostics">
+          <span class="nav-icon">⚑</span><span>Diagnostica</span>
+          <span id="badge-diag" class="nav-badge hidden">0</span>
+        </button>
+        <button class="nav-item" data-tab="system">
+          <span class="nav-icon">◈</span><span>Sistema &amp; UI</span>
+        </button>
+      </nav>
+      <div class="sidebar-footer">
+        <div id="sidebar-ram" class="muted tiny">UI RAM: —</div>
+        <button id="btn-logout" class="btn btn-ghost btn-sm btn-block">Esci</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="page-title">Panoramica</h1>
+          <p id="page-subtitle" class="muted small">Stato del sistema di backup</p>
+        </div>
+        <div class="topbar-actions">
+          <span id="live-pill" class="pill pill-muted hidden">● In esecuzione…</span>
+          <button id="btn-refresh" class="btn btn-ghost btn-sm" title="Aggiorna dati">↻ Aggiorna</button>
+          <button id="btn-run-now" class="btn btn-primary btn-sm">▶ Avvia backup</button>
+        </div>
+      </header>
+
+      <div id="content" class="content">
+        <!-- Panoramica -->
+        <section id="tab-overview" class="tab-panel active"></section>
+
+        <!-- Destinazioni & Snapshot -->
+        <section id="tab-destinations" class="tab-panel"></section>
+
+        <!-- Esecuzioni & Log -->
+        <section id="tab-runs" class="tab-panel"></section>
+
+        <!-- Configurazione -->
+        <section id="tab-config" class="tab-panel"></section>
+
+        <!-- Diagnostica -->
+        <section id="tab-diagnostics" class="tab-panel"></section>
+
+        <!-- Sistema & UI -->
+        <section id="tab-system" class="tab-panel"></section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Generic Modal -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h3 id="modal-title">Conferma</h3>
+        <button id="modal-close" class="btn-icon" aria-label="Chiudi">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toasts" class="toasts"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

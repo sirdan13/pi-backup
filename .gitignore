@@ -15,3 +15,8 @@ config.env
 # stato runtime
 .last_run
 .backup.lock
+runs.jsonl
+ui_auth.json
+config.env.bak*
+__pycache__/
+*.pyc
