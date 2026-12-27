@@ -243,8 +243,8 @@ fi
 SERVICE_CONTENT="$MARKER
 [Unit]
 Description=autobackup — backup di progetti, unit systemd e documenti
-After=network-online.target
-Wants=network-online.target
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
 
 [Service]
 Type=oneshot

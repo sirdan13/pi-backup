@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import datetime as dt
 import fcntl
 import getpass
@@ -80,6 +81,7 @@ IGNORED_SCAN_DIRS = {".git", "node_modules", "venv", ".venv", "__pycache__", ".c
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, Any]] = {}
 _SIZE_CACHE: dict[str, tuple[float, int | None]] = {}
+_REFRESH_LOCKS: dict[str, threading.Lock] = {}
 
 _SESSION_LOCK = threading.Lock()
 _SESSIONS: dict[str, dict[str, Any]] = {}
@@ -115,6 +117,40 @@ def cache_invalidate(prefix: str = "") -> None:
         for k in list(_CACHE.keys()):
             if k.startswith(prefix):
                 _CACHE.pop(k, None)
+
+
+def get_refresh_lock(key: str) -> threading.Lock:
+    with _CACHE_LOCK:
+        lock = _REFRESH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REFRESH_LOCKS[key] = lock
+        return lock
+
+
+def _singleflight_cached(key: str, max_age: float, refresh: bool, compute: Any) -> Any:
+    if not refresh:
+        cached = cache_get(key, max_age)
+        if cached is not None:
+            return cached
+    lock = get_refresh_lock(key)
+    waited = False
+    if not lock.acquire(blocking=False):
+        waited = True
+        lock.acquire()
+    try:
+        if not refresh:
+            cached = cache_get(key, max_age)
+            if cached is not None:
+                return cached
+        elif waited:
+            # Coalesce concurrent forced refreshes triggered within the same burst.
+            cached = cache_get(key, 2.0)
+            if cached is not None:
+                return cached
+        return cache_set(key, compute())
+    finally:
+        lock.release()
 
 
 def get_install_home_and_user() -> tuple[str, str]:
@@ -167,6 +203,19 @@ def run_cmd(
     )
 
 
+def run_cmd_safe(
+    args: list[str],
+    timeout: float = 10.0,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return run_cmd(args, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", f"timeout dopo {timeout}s")
+    except OSError as exc:
+        return subprocess.CompletedProcess(args, 127, "", str(exc))
+
+
 def format_bytes(num: int | None) -> str:
     if num is None:
         return "—"
@@ -178,26 +227,33 @@ def format_bytes(num: int | None) -> str:
     return f"{num} B"
 
 
-def tail_file(path: Path, max_lines: int = 200) -> list[str]:
+def tail_file(path: Path, max_lines: int = 200, max_bytes: int = 2 * 1024 * 1024) -> list[str]:
     """Legge le ultime max_lines righe senza caricare tutto il file in RAM."""
     if not path.is_file():
         return []
-    max_lines = max(1, min(max_lines, 5000))
+    max_lines = max(1, min(max_lines, 6000))
     block_size = 8192
-    data = b""
+    chunks: list[bytes] = []
+    total_bytes = 0
+    nl_count = 0
     try:
         with path.open("rb") as f:
             f.seek(0, os.SEEK_END)
             pos = f.tell()
-            while pos > 0 and data.count(b"\n") <= max_lines:
+            while pos > 0 and nl_count <= max_lines:
                 read_len = min(block_size, pos)
                 pos -= read_len
                 f.seek(pos)
-                data = f.read(read_len) + data
-                if len(data) > 2 * 1024 * 1024:
+                chunk = f.read(read_len)
+                chunks.append(chunk)
+                total_bytes += len(chunk)
+                nl_count += chunk.count(b"\n")
+                if total_bytes >= max_bytes:
                     break
     except OSError:
         return []
+    chunks.reverse()
+    data = b"".join(chunks)
     lines = data.decode("utf-8", errors="replace").splitlines()
     return lines[-max_lines:]
 
@@ -523,6 +579,9 @@ def load_config_structured(include_secret: bool = False) -> dict[str, Any]:
         "backup_prefix": str(raw.get("BACKUP_PREFIX", "backup")),
         "min_interval_hours": _to_int(raw.get("MIN_INTERVAL_HOURS"), 12),
         "min_uptime_minutes": _to_int(raw.get("MIN_UPTIME_MINUTES"), 15),
+        "require_time_sync": _to_bool(raw.get("REQUIRE_TIME_SYNC"), True),
+        "schedule_window": str(raw.get("SCHEDULE_WINDOW", "")).strip(),
+        "max_age_hours": _to_int(raw.get("MAX_AGE_HOURS"), 0),
         "backup_self": _to_bool(raw.get("BACKUP_SELF"), False),
         "log_file": str(raw.get("LOG_FILE", "$SCRIPT_DIR/backup.log")),
         "log_file_expanded": expand_cfg_path(str(raw.get("LOG_FILE", "$SCRIPT_DIR/backup.log"))),
@@ -618,10 +677,19 @@ def validate_and_render_config(payload: dict[str, Any], existing_token: str = ""
 
     min_interval = int(payload.get("min_interval_hours", 12))
     min_uptime = int(payload.get("min_uptime_minutes", 15))
+    require_time_sync = _to_bool(payload.get("require_time_sync"), True)
+    schedule_window = str(payload.get("schedule_window", "")).strip()
+    max_age_hours = int(payload.get("max_age_hours", 0))
     if not (0 <= min_interval <= 720):
         raise ValueError("MIN_INTERVAL_HOURS deve essere tra 0 e 720.")
     if not (0 <= min_uptime <= 240):
         raise ValueError("MIN_UPTIME_MINUTES deve essere tra 0 e 240.")
+    if schedule_window and not re.match(
+        r"^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$", schedule_window
+    ):
+        raise ValueError("SCHEDULE_WINDOW non valido (usa formato HH:MM-HH:MM, es. 02:45-03:55).")
+    if not (0 <= max_age_hours <= 2160):
+        raise ValueError("MAX_AGE_HOURS deve essere tra 0 e 2160.")
 
     log_file = str(payload.get("log_file", "$SCRIPT_DIR/backup.log")).strip()
     if not log_file:
@@ -697,6 +765,9 @@ def validate_and_render_config(payload: dict[str, Any], existing_token: str = ""
         f"BACKUP_PREFIX={_bash_dq(backup_prefix, False)}",
         f"MIN_INTERVAL_HOURS={min_interval}",
         f"MIN_UPTIME_MINUTES={min_uptime}",
+        f"REQUIRE_TIME_SYNC={'true' if require_time_sync else 'false'}",
+        f"SCHEDULE_WINDOW={_bash_dq(schedule_window, False)}",
+        f"MAX_AGE_HOURS={max_age_hours}",
         f"BACKUP_SELF={'true' if backup_self else 'false'}",
         f"LOG_FILE={_bash_dq(log_file, True)}",
         "",
@@ -775,101 +846,103 @@ def detect_unit_name() -> str:
     return "autobackup"
 
 
-def discover_projects_detailed(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    if cfg is None:
-        cfg = load_config_structured()
-    promote = cfg["promote_to_parent"]
-    excludes = cfg["exclude_project_paths"]
-    backup_self = cfg["backup_self"]
+def discover_projects_detailed(cfg: dict[str, Any] | None = None, refresh: bool = False) -> dict[str, Any]:
+    def _compute() -> dict[str, Any]:
+        active_cfg = cfg if cfg is not None else load_config_structured()
+        promote = active_cfg["promote_to_parent"]
+        excludes = active_cfg["exclude_project_paths"]
+        backup_self = active_cfg["backup_self"]
 
-    raw_units: list[str] = []
-    if shutil.which("systemctl"):
-        res = run_cmd(
-            ["systemctl", "list-units", "--type=service", "--all", "--no-legend", "--plain"],
-            timeout=10,
-        )
-        if res.returncode == 0:
-            for line in res.stdout.splitlines():
-                parts = line.split()
-                if parts:
-                    raw_units.append(parts[0])
+        raw_units: list[str] = []
+        if shutil.which("systemctl"):
+            res = run_cmd_safe(
+                ["systemctl", "list-units", "--type=service", "--all", "--no-legend", "--plain"],
+                timeout=10,
+            )
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    parts = line.split()
+                    if parts:
+                        raw_units.append(parts[0])
 
-    unit_wds: list[dict[str, str]] = []
-    if raw_units:
-        # Chiamata unica in batch (molto più veloce di un loop per unit)
-        res = run_cmd(
-            ["systemctl", "show", "-p", "Id", "-p", "WorkingDirectory", "--", *raw_units],
-            timeout=12,
-        )
-        if res.returncode == 0:
-            cur_id = ""
-            cur_wd = ""
-            for line in res.stdout.splitlines() + [""]:
-                if not line.strip():
-                    if cur_id and cur_wd and cur_wd != "/" and not cur_wd.startswith("!"):
-                        unit_wds.append({"unit": cur_id, "raw_wd": cur_wd})
-                    cur_id, cur_wd = "", ""
-                elif line.startswith("Id="):
-                    cur_id = line[3:].strip()
-                elif line.startswith("WorkingDirectory="):
-                    cur_wd = line[17:].strip()
+        unit_wds: list[dict[str, str]] = []
+        if raw_units:
+            # Chiamata unica in batch (molto più veloce di un loop per unit)
+            res = run_cmd_safe(
+                ["systemctl", "show", "-p", "Id", "-p", "WorkingDirectory", "--", *raw_units],
+                timeout=12,
+            )
+            if res.returncode == 0:
+                cur_id = ""
+                cur_wd = ""
+                for line in res.stdout.splitlines() + [""]:
+                    if not line.strip():
+                        if cur_id and cur_wd and cur_wd != "/" and not cur_wd.startswith("!"):
+                            unit_wds.append({"unit": cur_id, "raw_wd": cur_wd})
+                        cur_id, cur_wd = "", ""
+                    elif line.startswith("Id="):
+                        cur_id = line[3:].strip()
+                    elif line.startswith("WorkingDirectory="):
+                        cur_wd = line[17:].strip()
 
-    candidates: dict[str, dict[str, Any]] = {}
-    excluded_items: list[dict[str, Any]] = []
+        candidates: dict[str, dict[str, Any]] = {}
+        excluded_items: list[dict[str, Any]] = []
 
-    for item in unit_wds:
-        d = item["raw_wd"]
-        promoted_from = None
-        for suffix in promote:
-            if suffix and d.endswith("/" + suffix):
-                promoted_from = d
-                d = os.path.dirname(d)
-                break
-        reason = None
-        if not backup_self and d == str(SCRIPT_DIR):
-            reason = "BACKUP_SELF=false (cartella autobackup)"
-        else:
-            for excl in excludes:
-                if excl and excl in d:
-                    reason = f"escluso da '{excl}'"
+        for item in unit_wds:
+            d = item["raw_wd"]
+            promoted_from = None
+            for suffix in promote:
+                if suffix and d.endswith("/" + suffix):
+                    promoted_from = d
+                    d = os.path.dirname(d)
                     break
-        if reason:
-            excluded_items.append({"path": d, "unit": item["unit"], "reason": reason})
-            continue
-        entry = candidates.setdefault(
-            d,
-            {
-                "path": d,
-                "name": os.path.basename(d) or d,
-                "exists": os.path.isdir(d),
-                "units": [],
-                "promoted_from": None,
-                "deduped_under": None,
-            },
-        )
-        if item["unit"] not in entry["units"]:
-            entry["units"].append(item["unit"])
-        if promoted_from:
-            entry["promoted_from"] = promoted_from
+            reason = None
+            if not backup_self and d == str(SCRIPT_DIR):
+                reason = "BACKUP_SELF=false (cartella autobackup)"
+            else:
+                for excl in excludes:
+                    if excl and excl in d:
+                        reason = f"escluso da '{excl}'"
+                        break
+            if reason:
+                excluded_items.append({"path": d, "unit": item["unit"], "reason": reason})
+                continue
+            entry = candidates.setdefault(
+                d,
+                {
+                    "path": d,
+                    "name": os.path.basename(d) or d,
+                    "exists": os.path.isdir(d),
+                    "units": [],
+                    "promoted_from": None,
+                    "deduped_under": None,
+                },
+            )
+            if item["unit"] not in entry["units"]:
+                entry["units"].append(item["unit"])
+            if promoted_from:
+                entry["promoted_from"] = promoted_from
 
-    sorted_paths = sorted(candidates.keys())
-    included: list[dict[str, Any]] = []
-    deduped: list[dict[str, Any]] = []
-    for p in sorted_paths:
-        parent = next((o for o in sorted_paths if o != p and p.startswith(o.rstrip("/") + "/")), None)
-        entry = candidates[p]
-        if parent:
-            entry["deduped_under"] = parent
-            deduped.append(entry)
-        else:
-            included.append(entry)
+        sorted_paths = sorted(candidates.keys())
+        included: list[dict[str, Any]] = []
+        deduped: list[dict[str, Any]] = []
+        for p in sorted_paths:
+            parent = next((o for o in sorted_paths if o != p and p.startswith(o.rstrip("/") + "/")), None)
+            entry = candidates[p]
+            if parent:
+                entry["deduped_under"] = parent
+                deduped.append(entry)
+            else:
+                included.append(entry)
 
-    return {
-        "projects": included,
-        "excluded": excluded_items,
-        "deduped": deduped,
-        "count": len(included),
-    }
+        return {
+            "projects": included,
+            "excluded": excluded_items,
+            "deduped": deduped,
+            "count": len(included),
+        }
+
+    return _singleflight_cached("projects", 30.0, refresh, _compute)
 
 
 # =============================================================================
@@ -889,58 +962,61 @@ def parse_unit_file(path: Path) -> dict[str, str]:
     return data
 
 
-def get_schedule_info() -> dict[str, Any]:
-    unit = detect_unit_name()
-    service_file = UNIT_DIR / f"{unit}.service"
-    timer_file = UNIT_DIR / f"{unit}.timer"
-    timer_kv = parse_unit_file(timer_file)
-    timer_raw = timer_file.read_text(encoding="utf-8", errors="replace") if timer_file.is_file() else ""
-    managed = MANAGED_MARKER in timer_raw
+def get_schedule_info(refresh: bool = False) -> dict[str, Any]:
+    def _compute() -> dict[str, Any]:
+        unit = detect_unit_name()
+        service_file = UNIT_DIR / f"{unit}.service"
+        timer_file = UNIT_DIR / f"{unit}.timer"
+        timer_kv = parse_unit_file(timer_file)
+        timer_raw = timer_file.read_text(encoding="utf-8", errors="replace") if timer_file.is_file() else ""
+        managed = MANAGED_MARKER in timer_raw
 
-    enabled = "unknown"
-    active = "unknown"
-    next_elapse = ""
-    last_trigger = ""
-    service_active = "unknown"
+        enabled = "unknown"
+        active = "unknown"
+        next_elapse = ""
+        last_trigger = ""
+        service_active = "unknown"
 
-    if shutil.which("systemctl"):
-        enabled = run_cmd(["systemctl", "is-enabled", f"{unit}.timer"], timeout=5).stdout.strip() or "disabled"
-        active = run_cmd(["systemctl", "is-active", f"{unit}.timer"], timeout=5).stdout.strip() or "inactive"
-        service_active = run_cmd(["systemctl", "is-active", f"{unit}.service"], timeout=5).stdout.strip() or "inactive"
-        show = run_cmd(
-            ["systemctl", "show", f"{unit}.timer", "-p", "NextElapseUSecRealtime", "-p", "LastTriggerUSec"],
-            timeout=5,
-        )
-        for line in show.stdout.splitlines():
-            if line.startswith("NextElapseUSecRealtime="):
-                next_elapse = line.split("=", 1)[1].strip()
-            elif line.startswith("LastTriggerUSec="):
-                last_trigger = line.split("=", 1)[1].strip()
+        if shutil.which("systemctl"):
+            enabled = run_cmd_safe(["systemctl", "is-enabled", f"{unit}.timer"], timeout=5).stdout.strip() or "disabled"
+            active = run_cmd_safe(["systemctl", "is-active", f"{unit}.timer"], timeout=5).stdout.strip() or "inactive"
+            service_active = run_cmd_safe(["systemctl", "is-active", f"{unit}.service"], timeout=5).stdout.strip() or "inactive"
+            show = run_cmd_safe(
+                ["systemctl", "show", f"{unit}.timer", "-p", "NextElapseUSecRealtime", "-p", "LastTriggerUSec"],
+                timeout=5,
+            )
+            for line in show.stdout.splitlines():
+                if line.startswith("NextElapseUSecRealtime="):
+                    next_elapse = line.split("=", 1)[1].strip()
+                elif line.startswith("LastTriggerUSec="):
+                    last_trigger = line.split("=", 1)[1].strip()
 
-    calendar = timer_kv.get("OnCalendar", "")
-    next_iterations: list[str] = []
-    if calendar and shutil.which("systemd-analyze"):
-        ana = run_cmd(["systemd-analyze", "calendar", "--iterations=4", calendar], timeout=5)
-        if ana.returncode == 0:
-            for ln in ana.stdout.splitlines():
-                if "Next elapse:" in ln or "Iteration #" in ln:
-                    next_iterations.append(ln.split(":", 1)[1].strip() if ":" in ln else ln.strip())
+        calendar = timer_kv.get("OnCalendar", "")
+        next_iterations: list[str] = []
+        if calendar and shutil.which("systemd-analyze"):
+            ana = run_cmd_safe(["systemd-analyze", "calendar", "--iterations=4", calendar], timeout=5)
+            if ana.returncode == 0:
+                for ln in ana.stdout.splitlines():
+                    if "Next elapse:" in ln or "Iteration #" in ln:
+                        next_iterations.append(ln.split(":", 1)[1].strip() if ":" in ln else ln.strip())
 
-    return {
-        "unit_name": unit,
-        "service_exists": service_file.is_file(),
-        "timer_exists": timer_file.is_file(),
-        "managed": managed,
-        "on_calendar": calendar,
-        "persistent": timer_kv.get("Persistent", "false").lower() == "true",
-        "randomized_delay_sec": timer_kv.get("RandomizedDelaySec", "0"),
-        "enabled": enabled,
-        "active": active,
-        "service_active": service_active,
-        "next_elapse": next_elapse,
-        "last_trigger": last_trigger,
-        "next_iterations": next_iterations,
-    }
+        return {
+            "unit_name": unit,
+            "service_exists": service_file.is_file(),
+            "timer_exists": timer_file.is_file(),
+            "managed": managed,
+            "on_calendar": calendar,
+            "persistent": timer_kv.get("Persistent", "false").lower() == "true",
+            "randomized_delay_sec": timer_kv.get("RandomizedDelaySec", "0"),
+            "enabled": enabled,
+            "active": active,
+            "service_active": service_active,
+            "next_elapse": next_elapse,
+            "last_trigger": last_trigger,
+            "next_iterations": next_iterations,
+        }
+
+    return _singleflight_cached("schedule", 15.0, refresh, _compute)
 
 
 def validate_calendar(expr: str) -> dict[str, Any]:
@@ -997,9 +1073,10 @@ def update_schedule(payload: dict[str, Any]) -> dict[str, Any]:
     enabled = run_cmd(["systemctl", "is-enabled", f"{unit}.timer"], timeout=5).stdout.strip()
     if enabled == "enabled":
         run_cmd(["systemctl", "restart", f"{unit}.timer"], timeout=10)
+    cache_invalidate("schedule")
     cache_invalidate("overview")
     cache_invalidate("diag")
-    return get_schedule_info()
+    return get_schedule_info(refresh=True)
 
 
 def toggle_schedule(enable: bool) -> dict[str, Any]:
@@ -1008,8 +1085,9 @@ def toggle_schedule(enable: bool) -> dict[str, Any]:
     res = run_cmd(["systemctl", action, "--now", f"{unit}.timer"], timeout=10)
     if res.returncode != 0:
         raise RuntimeError(f"systemctl {action} fallito: {(res.stderr or res.stdout).strip()}")
+    cache_invalidate("schedule")
     cache_invalidate("overview")
-    return get_schedule_info()
+    return get_schedule_info(refresh=True)
 
 
 # =============================================================================
@@ -1034,7 +1112,7 @@ def get_run_status() -> dict[str, Any]:
     unit = detect_unit_name()
     svc_active = ""
     if shutil.which("systemctl"):
-        svc_active = run_cmd(["systemctl", "is-active", f"{unit}.service"], timeout=4).stdout.strip()
+        svc_active = run_cmd_safe(["systemctl", "is-active", f"{unit}.service"], timeout=4).stdout.strip()
     manual_running = False
     manual_meta: dict[str, Any] = {}
     with _RUN_LOCK:
@@ -1132,10 +1210,8 @@ def parse_legacy_runs_from_log(log_path: Path, limit: int = 80) -> list[dict[str
     runs: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
     cur_dest: dict[str, Any] | None = None
-    try:
-        with log_path.open("r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()[-6000:]
-    except OSError:
+    lines = tail_file(log_path, max_lines=6000, max_bytes=2 * 1024 * 1024)
+    if not lines:
         return []
 
     for raw in lines:
@@ -1233,7 +1309,60 @@ def parse_legacy_runs_from_log(log_path: Path, limit: int = 80) -> list[dict[str
     return runs[:limit]
 
 
-def get_runs_history(limit: int = 80, status_filter: str = "") -> list[dict[str, Any]]:
+def _skip_reason_key(rec: dict[str, Any]) -> str:
+    sr = str(rec.get("skip_reason") or "").strip()
+    if sr:
+        return sr
+    msg = str(rec.get("message") or "").lower()
+    if "uptime" in msg or "acceso da meno" in msg:
+        return "low_uptime"
+    if "ntp" in msg or "sincronizzato" in msg:
+        return "ntp_unsynced"
+    if "finestra" in msg:
+        return "outside_window"
+    if "intervallo" in msg or "min fa" in msg:
+        return "min_interval"
+    if "già in esecuzione" in msg:
+        return "lock_busy"
+    return msg
+
+
+def coalesce_skipped_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Raggruppa run consecutivi 'skipped' (lista ordinata dal più recente al più vecchio)."""
+    out: list[dict[str, Any]] = []
+    for r in runs:
+        if r.get("status") == "skipped":
+            key = _skip_reason_key(r)
+            cnt = int(r.get("skip_count", 1))
+            first = r.get("first_seen") or r.get("started_at") or r.get("timestamp")
+            last = r.get("started_at") or r.get("timestamp")
+            if (
+                out
+                and out[-1].get("status") == "skipped"
+                and out[-1].get("mode") == r.get("mode")
+                and out[-1].get("_skip_key") == key
+            ):
+                out[-1]["skip_count"] = int(out[-1].get("skip_count", 1)) + cnt
+                out[-1]["first_seen"] = first
+                continue
+            item = dict(r)
+            item["skip_count"] = cnt
+            item["first_seen"] = first
+            item["last_seen"] = last
+            item["_skip_key"] = key
+            out.append(item)
+        else:
+            out.append(r)
+    for item in out:
+        item.pop("_skip_key", None)
+    return out
+
+
+def get_runs_history_meta(
+    limit: int = 80,
+    status_filter: str = "",
+    exclude_skipped: bool = False,
+) -> dict[str, Any]:
     cfg = load_config_structured()
     log_path = Path(cfg["log_file_expanded"])
     structured: list[dict[str, Any]] = []
@@ -1267,7 +1396,7 @@ def get_runs_history(limit: int = 80, status_filter: str = "") -> list[dict[str,
             seen_keys.add(f"{rec.get('timestamp','')}|{rec.get('mode','')}")
     structured.reverse()
 
-    legacy = parse_legacy_runs_from_log(log_path, limit=200)
+    legacy = parse_legacy_runs_from_log(log_path, limit=250)
     merged = list(structured)
     for item in legacy:
         key = f"{item.get('timestamp','')}|{item.get('mode','')}"
@@ -1276,10 +1405,26 @@ def get_runs_history(limit: int = 80, status_filter: str = "") -> list[dict[str,
             seen_keys.add(key)
 
     merged.sort(key=lambda r: str(r.get("started_at") or r.get("timestamp") or ""), reverse=True)
-    if status_filter:
+    skipped_total = sum(int(r.get("skip_count", 1)) for r in merged if r.get("status") == "skipped")
+
+    coalesced = coalesce_skipped_runs(merged)
+    if exclude_skipped and not status_filter:
+        filtered = [r for r in coalesced if r.get("status") != "skipped"]
+    elif status_filter:
         sf = status_filter.lower()
-        merged = [r for r in merged if str(r.get("status", "")).lower() == sf]
-    return merged[:limit]
+        filtered = [r for r in coalesced if str(r.get("status", "")).lower() == sf]
+    else:
+        filtered = coalesced
+
+    return {
+        "runs": filtered[:limit],
+        "skipped_total": skipped_total,
+        "skipped_groups": sum(1 for r in coalesced if r.get("status") == "skipped"),
+    }
+
+
+def get_runs_history(limit: int = 80, status_filter: str = "", exclude_skipped: bool = False) -> list[dict[str, Any]]:
+    return get_runs_history_meta(limit=limit, status_filter=status_filter, exclude_skipped=exclude_skipped)["runs"]
 
 
 # =============================================================================
@@ -1352,6 +1497,10 @@ done
         "BatchMode=yes",
         "-o",
         "ConnectTimeout=5",
+        "-o",
+        "ServerAliveInterval=3",
+        "-o",
+        "ServerAliveCountMax=1",
         "-o",
         "StrictHostKeyChecking=accept-new",
         host,
@@ -1467,7 +1616,7 @@ done
     return info
 
 
-def _local_probe(dest: dict[str, Any], backup_prefix: str) -> dict[str, Any]:
+def _local_probe(dest: dict[str, Any], backup_prefix: str, with_sizes: bool = False) -> dict[str, Any]:
     path_str = expand_cfg_path(dest["path"])
     keep_days = int(dest.get("keep_days", 30))
     req_mount = bool(dest.get("require_mount", True))
@@ -1494,7 +1643,7 @@ def _local_probe(dest: dict[str, Any], backup_prefix: str) -> dict[str, Any]:
     }
     if req_mount:
         if shutil.which("mountpoint"):
-            mp = run_cmd(["mountpoint", "-q", path_str], timeout=3)
+            mp = run_cmd_safe(["mountpoint", "-q", path_str], timeout=3)
             mounted = mp.returncode == 0
         else:
             mounted = os.path.ismount(path_str)
@@ -1509,7 +1658,7 @@ def _local_probe(dest: dict[str, Any], backup_prefix: str) -> dict[str, Any]:
     info["reachable"] = True
     # Filesystem & spazio disco
     if shutil.which("findmnt"):
-        fm = run_cmd(["findmnt", "-n", "-o", "FSTYPE", "-T", path_str], timeout=3)
+        fm = run_cmd_safe(["findmnt", "-n", "-o", "FSTYPE", "-T", path_str], timeout=3)
         if fm.returncode == 0 and fm.stdout.strip():
             info["fstype"] = fm.stdout.strip().splitlines()[0]
     try:
@@ -1533,6 +1682,8 @@ def _local_probe(dest: dict[str, Any], backup_prefix: str) -> dict[str, Any]:
 
     now_ts = time.time()
     cutoff_ts = now_ts - keep_days * 86400
+    meta_deadline = time.monotonic() + 6.0
+    size_deadline = time.monotonic() + 8.0
     entries: list[dict[str, Any]] = []
 
     try:
@@ -1554,12 +1705,27 @@ def _local_probe(dest: dict[str, Any], backup_prefix: str) -> dict[str, Any]:
                 age_days = round((now_ts - ref_ts) / 86400.0, 1)
                 drift = bool(ts_dt and abs(mtime - ts_dt.timestamp()) > 2 * 86400)
                 expired = ref_ts < cutoff_ts
-                try:
-                    subs = set(os.listdir(e.path))
-                except OSError:
-                    subs = set()
-                incomplete = not {"projects", "documents", "systemd"}.issubset(subs)
-                sz = dir_size_fast(Path(e.path), max_files=2000, timeout_sec=1.5)
+                subs: set[str] = set()
+                incomplete = False
+                if time.monotonic() < meta_deadline:
+                    try:
+                        subs = set(os.listdir(e.path))
+                        incomplete = not {"projects", "documents", "systemd"}.issubset(subs)
+                    except OSError:
+                        incomplete = True
+                cache_key = f"local:{dest['id']}:{dname}"
+                sz: int | None = None
+                if with_sizes and time.monotonic() < size_deadline:
+                    remaining = max(0.2, min(1.5, size_deadline - time.monotonic()))
+                    sz = dir_size_fast(Path(e.path), max_files=2000, timeout_sec=remaining)
+                    if sz is not None:
+                        with _CACHE_LOCK:
+                            _SIZE_CACHE[cache_key] = (time.monotonic(), sz)
+                else:
+                    with _CACHE_LOCK:
+                        c = _SIZE_CACHE.get(cache_key)
+                        if c and (time.monotonic() - c[0]) < 600:
+                            sz = c[1]
                 entries.append(
                     {
                         "name": dname,
@@ -1612,7 +1778,7 @@ def _rclone_probe(dest: dict[str, Any]) -> dict[str, Any]:
         info["error"] = "rclone non installato"
         return info
     rname = remote.split(":", 1)[0] + ":"
-    res = run_cmd([rclone_bin, "listremotes"], timeout=6)
+    res = run_cmd_safe([rclone_bin, "listremotes"], timeout=6)
     if res.returncode == 0 and rname in res.stdout.splitlines():
         info["reachable"] = True
     else:
@@ -1620,36 +1786,42 @@ def _rclone_probe(dest: dict[str, Any]) -> dict[str, Any]:
     return info
 
 
-def get_destinations_status(refresh: bool = False, with_sizes: bool = False) -> list[dict[str, Any]]:
+def _probe_single_dest(dest: dict[str, Any], prefix: str, with_sizes: bool) -> dict[str, Any]:
+    if dest["type"] == "ssh":
+        return _ssh_probe(dest, with_sizes=with_sizes)
+    if dest["type"] == "local":
+        return _local_probe(dest, prefix, with_sizes=with_sizes)
+    if dest["type"] == "rclone":
+        return _rclone_probe(dest)
+    return {
+        "id": dest["id"],
+        "name": dest["name"],
+        "type": dest["type"],
+        "reachable": False,
+        "error": f"Tipo sconosciuto: {dest['type']}",
+        "snapshots": [],
+        "snapshot_count": 0,
+        "expired_count": 0,
+    }
+
+
+def get_destinations_status(
+    refresh: bool = False,
+    with_sizes: bool = False,
+    cfg: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     cache_key = f"dests:{'sz' if with_sizes else 'fast'}"
-    if not refresh:
-        cached = cache_get(cache_key, 45.0)
-        if cached is not None:
-            return cached
-    cfg = load_config_structured()
-    prefix = cfg["backup_prefix"]
-    results = []
-    for dest in cfg["destinations"]:
-        if dest["type"] == "ssh":
-            results.append(_ssh_probe(dest, with_sizes=with_sizes))
-        elif dest["type"] == "local":
-            results.append(_local_probe(dest, prefix))
-        elif dest["type"] == "rclone":
-            results.append(_rclone_probe(dest))
-        else:
-            results.append(
-                {
-                    "id": dest["id"],
-                    "name": dest["name"],
-                    "type": dest["type"],
-                    "reachable": False,
-                    "error": f"Tipo sconosciuto: {dest['type']}",
-                    "snapshots": [],
-                    "snapshot_count": 0,
-                    "expired_count": 0,
-                }
-            )
-    return cache_set(cache_key, results)
+
+    def _compute() -> list[dict[str, Any]]:
+        active_cfg = cfg if cfg is not None else load_config_structured()
+        prefix = active_cfg["backup_prefix"]
+        dests = active_cfg["destinations"]
+        if len(dests) <= 1:
+            return [_probe_single_dest(d, prefix, with_sizes) for d in dests]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(dests))) as pool:
+            return list(pool.map(lambda d: _probe_single_dest(d, prefix, with_sizes), dests))
+
+    return _singleflight_cached(cache_key, 45.0, refresh, _compute)
 
 
 def _find_dest(dest_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1746,6 +1918,7 @@ def prune_destination(dest_id: str, dry_run: bool = True) -> dict[str, Any]:
         deleted = _delete_local_snapshots(dest, candidates)
     cache_invalidate("dests:")
     cache_invalidate("diag")
+    cache_invalidate("overview")
     return {"dry_run": False, "candidates": candidates, "deleted": deleted}
 
 
@@ -1763,6 +1936,7 @@ def delete_single_snapshot(dest_id: str, snapshot_name: str) -> dict[str, Any]:
         raise ValueError("Eliminazione manuale non supportata per rclone.")
     cache_invalidate("dests:")
     cache_invalidate("diag")
+    cache_invalidate("overview")
     return {"deleted": deleted}
 
 
@@ -1788,17 +1962,22 @@ def _scan_project_issues(projects: list[dict[str, Any]], has_fat_ssh: bool) -> t
                 total = 0
                 cnt = 0
                 try:
-                    for e in os.scandir(dirpath):
-                        if e.is_file(follow_symlinks=False):
-                            total += e.stat(follow_symlinks=False).st_size
-                            cnt += 1
+                    with os.scandir(dirpath) as it:
+                        for e in it:
+                            if cnt % 200 == 0 and time.monotonic() > deadline:
+                                break
+                            if e.is_file(follow_symlinks=False):
+                                total += e.stat(follow_symlinks=False).st_size
+                                cnt += 1
                 except OSError:
                     pass
                 if total >= 50 * 1024 * 1024:
                     big_backup_dirs.append(
                         {"path": dirpath, "size_bytes": total, "size_human": format_bytes(total), "files": cnt}
                     )
-            for name in filenames + dirnames:
+            for idx, name in enumerate(filenames + dirnames):
+                if idx % 200 == 0 and time.monotonic() > deadline:
+                    break
                 full = os.path.join(dirpath, name)
                 if any(ch in EXFAT_BAD_CHARS for ch in name) and len(bad_files) < 20:
                     bad_files.append({"path": full, "chars": "".join(sorted(set(name) & EXFAT_BAD_CHARS))})
@@ -1814,7 +1993,7 @@ def _read_reboot_crons() -> list[dict[str, str]]:
     if target_user != "root":
         checks.append((target_user, ["crontab", "-u", target_user, "-l"]))
     for user, cmd in checks:
-        res = run_cmd(cmd, timeout=4)
+        res = run_cmd_safe(cmd, timeout=4)
         if res.returncode != 0:
             continue
         for ln in res.stdout.splitlines():
@@ -1883,32 +2062,38 @@ def _detect_received_backups() -> list[dict[str, Any]]:
             pass
 
     now_ts = time.time()
+    deadline = time.monotonic() + 4.0
     for c in candidates:
+        if time.monotonic() > deadline:
+            break
         rc = str(c.resolve())
         if rc in seen:
             continue
         seen.add(rc)
         snaps = []
         try:
-            for e in os.scandir(c):
-                if not e.is_dir(follow_symlinks=False):
-                    continue
-                st = e.stat(follow_symlinks=False)
-                ts_dt = parse_snapshot_ts(e.name)
-                subs = set()
-                try:
-                    subs = set(os.listdir(e.path))
-                except OSError:
-                    pass
-                snaps.append(
-                    {
-                        "name": e.name,
-                        "mtime": dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
-                        "age_days": round((now_ts - (ts_dt.timestamp() if ts_dt else st.st_mtime)) / 86400.0, 1),
-                        "incomplete": not {"projects", "documents", "systemd"}.issubset(subs),
-                        "mtime_drift": bool(ts_dt and abs(st.st_mtime - ts_dt.timestamp()) > 2 * 86400),
-                    }
-                )
+            with os.scandir(c) as it:
+                for e in it:
+                    if time.monotonic() > deadline:
+                        break
+                    if not e.is_dir(follow_symlinks=False):
+                        continue
+                    st = e.stat(follow_symlinks=False)
+                    ts_dt = parse_snapshot_ts(e.name)
+                    subs = set()
+                    try:
+                        subs = set(os.listdir(e.path))
+                    except OSError:
+                        pass
+                    snaps.append(
+                        {
+                            "name": e.name,
+                            "mtime": dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                            "age_days": round((now_ts - (ts_dt.timestamp() if ts_dt else st.st_mtime)) / 86400.0, 1),
+                            "incomplete": not {"projects", "documents", "systemd"}.issubset(subs),
+                            "mtime_drift": bool(ts_dt and abs(st.st_mtime - ts_dt.timestamp()) > 2 * 86400),
+                        }
+                    )
         except OSError:
             continue
         snaps.sort(key=lambda x: x["name"], reverse=True)
@@ -1927,16 +2112,27 @@ def _detect_received_backups() -> list[dict[str, Any]]:
     return found
 
 
-def run_diagnostics(refresh: bool = False) -> dict[str, Any]:
-    if not refresh:
-        cached = cache_get("diag", 30.0)
-        if cached is not None:
-            return cached
-
-    cfg = load_config_structured()
-    dests = get_destinations_status(refresh=refresh, with_sizes=False)
-    disc = discover_projects_detailed(cfg)
-    sched = get_schedule_info()
+def _compute_diagnostics(
+    refresh: bool = False,
+    cfg: dict[str, Any] | None = None,
+    dests: list[dict[str, Any]] | None = None,
+    disc: dict[str, Any] | None = None,
+    sched: dict[str, Any] | None = None,
+    runs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    active_cfg = cfg if cfg is not None else load_config_structured()
+    active_dests = (
+        dests
+        if dests is not None
+        else get_destinations_status(refresh=refresh, with_sizes=False, cfg=active_cfg)
+    )
+    active_disc = disc if disc is not None else discover_projects_detailed(active_cfg, refresh=refresh)
+    active_sched = sched if sched is not None else get_schedule_info(refresh=refresh)
+    active_runs = runs if runs is not None else get_runs_history(limit=10)
+    cfg = active_cfg
+    dests = active_dests
+    disc = active_disc
+    sched = active_sched
     findings: list[dict[str, Any]] = []
 
     def add(severity: str, category: str, title: str, detail: str, suggestion: str = "") -> None:
@@ -2094,15 +2290,24 @@ def run_diagnostics(refresh: bool = False) -> dict[str, Any]:
                     "Libera spazio o riduci la retention.",
                 )
 
-    # 7. .last_run stantio
-    runs = get_runs_history(limit=10)
-    last_ok_run = next((r for r in runs if r.get("status") == "ok"), None)
+    # 7. .last_run stantio o oltre MAX_AGE_HOURS (dead-man switch)
+    runs = active_runs
     last_err_run = next((r for r in runs if r.get("status") == "error"), None)
     last_run_mtime = None
+    max_age_h = int(cfg.get("max_age_hours") or 0)
     if LAST_RUN_FILE.is_file():
         last_run_mtime = dt.datetime.fromtimestamp(os.stat(LAST_RUN_FILE).st_mtime).strftime("%Y-%m-%d %H:%M")
-        age_days = (time.time() - os.stat(LAST_RUN_FILE).st_mtime) / 86400.0
-        if age_days > 14 and last_err_run:
+        age_hours = (time.time() - os.stat(LAST_RUN_FILE).st_mtime) / 3600.0
+        age_days = age_hours / 24.0
+        if max_age_h > 0 and age_hours > max_age_h:
+            add(
+                "critical",
+                "stato",
+                f"Nessun backup riuscito da {int(age_hours)}h (max {max_age_h}h)",
+                f"Ultimo successo completo (.last_run): {last_run_mtime}. Anche se i singoli trigger sono saltati, è stata superata la soglia di sicurezza.",
+                "Verifica i log o forza un backup manuale dalla Panoramica.",
+            )
+        elif age_days > 14 and last_err_run:
             add(
                 "critical",
                 "stato",
@@ -2110,6 +2315,14 @@ def run_diagnostics(refresh: bool = False) -> dict[str, Any]:
                 "Nessun backup si è concluso senza errori di recente: il file .last_run viene aggiornato solo in caso di successo totale.",
                 "Risolvi gli errori dell'ultima esecuzione per riallineare la protezione anti-doppi-run.",
             )
+    elif max_age_h > 0:
+        add(
+            "warning",
+            "stato",
+            ".last_run assente (nessun backup completo registrato)",
+            f"Con MAX_AGE_HOURS={max_age_h} verrà eseguito un catch-up automatico al primo avvio stabile.",
+            "Esegui un backup completo per creare il riferimento .last_run.",
+        )
 
     # 8. Collisioni con reboot programmati in crontab
     reboot_crons = _read_reboot_crons()
@@ -2140,8 +2353,8 @@ def run_diagnostics(refresh: bool = False) -> dict[str, Any]:
         for d in dests
     )
     if uses_mega and Path("/etc/systemd/system/mega-cmd.service").is_file():
-        en = run_cmd(["systemctl", "is-enabled", "mega-cmd.service"], timeout=4).stdout.strip()
-        ac = run_cmd(["systemctl", "is-active", "mega-cmd.service"], timeout=4).stdout.strip()
+        en = run_cmd_safe(["systemctl", "is-enabled", "mega-cmd.service"], timeout=4).stdout.strip()
+        ac = run_cmd_safe(["systemctl", "is-active", "mega-cmd.service"], timeout=4).stdout.strip()
         if en != "enabled" or ac != "active":
             add(
                 "warning",
@@ -2202,7 +2415,11 @@ def run_diagnostics(refresh: bool = False) -> dict[str, Any]:
         "bad_files_count": len(bad_files),
         "fat_destinations": [d["name"] for d in fat_dests],
     }
-    return cache_set("diag", result)
+    return result
+
+
+def run_diagnostics(refresh: bool = False) -> dict[str, Any]:
+    return _singleflight_cached("diag", 30.0, refresh, lambda: _compute_diagnostics(refresh=refresh))
 
 
 # =============================================================================
@@ -2272,48 +2489,59 @@ def get_system_metrics() -> dict[str, Any]:
 
 
 def get_overview(refresh: bool = False) -> dict[str, Any]:
-    if not refresh:
-        cached = cache_get("overview", 15.0)
-        if cached is not None:
-            return cached
-    cfg = load_config_structured()
-    runs = get_runs_history(limit=8)
-    last_run_mtime = None
-    if LAST_RUN_FILE.is_file():
-        last_run_mtime = dt.datetime.fromtimestamp(os.stat(LAST_RUN_FILE).st_mtime).isoformat(timespec="seconds")
-    sched = get_schedule_info()
-    run_st = get_run_status()
-    dests = get_destinations_status(refresh=refresh, with_sizes=False)
-    diag = run_diagnostics(refresh=refresh)
-    disc = discover_projects_detailed(cfg)
+    def _compute() -> dict[str, Any]:
+        cfg = load_config_structured()
+        runs_meta = get_runs_history_meta(limit=10, exclude_skipped=True)
+        runs_10 = runs_meta["runs"]
+        runs = runs_10[:8]
+        last_run_mtime = None
+        if LAST_RUN_FILE.is_file():
+            last_run_mtime = dt.datetime.fromtimestamp(os.stat(LAST_RUN_FILE).st_mtime).isoformat(timespec="seconds")
+        sched = get_schedule_info(refresh=refresh)
+        run_st = get_run_status()
+        dests = get_destinations_status(refresh=refresh, with_sizes=False, cfg=cfg)
+        disc = discover_projects_detailed(cfg, refresh=refresh)
+        diag = cache_set(
+            "diag",
+            _compute_diagnostics(
+                refresh=refresh,
+                cfg=cfg,
+                dests=dests,
+                disc=disc,
+                sched=sched,
+                runs=runs_10,
+            ),
+        )
 
-    data = {
-        "system": get_system_metrics(),
-        "schedule": sched,
-        "run_status": {
-            "running": run_st["running"],
-            "lock_held": run_st["lock_held"],
-            "service_state": run_st["service_state"],
-        },
-        "last_success_file": last_run_mtime,
-        "recent_runs": runs,
-        "latest_run": runs[0] if runs else None,
-        "projects_count": disc["count"],
-        "destinations": dests,
-        "diagnostics_counts": diag["counts"],
-        "top_findings": diag["findings"][:5],
-        "config_summary": {
-            "backup_prefix": cfg["backup_prefix"],
-            "min_interval_hours": cfg["min_interval_hours"],
-            "min_uptime_minutes": cfg["min_uptime_minutes"],
-            "enable_notifications": cfg["enable_notifications"],
-            "has_notify_token": cfg["has_notify_token"],
-            "enable_db_dump": cfg["enable_db_dump"],
-            "backup_self": cfg["backup_self"],
-            "documents_count": len(cfg["document_paths"]),
-        },
-    }
-    return cache_set("overview", data)
+        return {
+            "system": get_system_metrics(),
+            "schedule": sched,
+            "run_status": {
+                "running": run_st["running"],
+                "lock_held": run_st["lock_held"],
+                "service_state": run_st["service_state"],
+            },
+            "last_success_file": last_run_mtime,
+            "recent_runs": runs,
+            "skipped_total": runs_meta["skipped_total"],
+            "latest_run": runs[0] if runs else None,
+            "projects_count": disc["count"],
+            "destinations": dests,
+            "diagnostics_counts": diag["counts"],
+            "top_findings": diag["findings"][:5],
+            "config_summary": {
+                "backup_prefix": cfg["backup_prefix"],
+                "min_interval_hours": cfg["min_interval_hours"],
+                "min_uptime_minutes": cfg["min_uptime_minutes"],
+                "enable_notifications": cfg["enable_notifications"],
+                "has_notify_token": cfg["has_notify_token"],
+                "enable_db_dump": cfg["enable_db_dump"],
+                "backup_self": cfg["backup_self"],
+                "documents_count": len(cfg["document_paths"]),
+            },
+        }
+
+    return _singleflight_cached("overview", 15.0, refresh, _compute)
 
 
 def get_logs(source: str = "file", lines: int = 250, query: str = "") -> dict[str, Any]:
@@ -2554,7 +2782,8 @@ class BackupUIHandler(BaseHTTPRequestHandler):
             elif path == "/api/runs":
                 limit = _to_int(qs.get("limit", ["80"])[0], 80)
                 status_f = qs.get("status", [""])[0]
-                self._send_json({"runs": get_runs_history(limit=min(limit, 200), status_filter=status_f)})
+                excl_skip = qs.get("exclude_skipped", ["0"])[0] == "1"
+                self._send_json(get_runs_history_meta(limit=min(limit, 200), status_filter=status_f, exclude_skipped=excl_skip))
             elif path == "/api/run/status":
                 self._send_json(get_run_status())
             elif path == "/api/logs":

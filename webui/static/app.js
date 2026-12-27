@@ -77,6 +77,14 @@
     return "ok";
   }
 
+  function fmtDate(val) {
+    if (!val) return "—";
+    const s = String(val).trim();
+    const m = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2}))?/);
+    if (!m) return s;
+    return `${m[1]} ${m[2]}${m[3] ? ":" + m[3] : ""}`;
+  }
+
   function statusPill(status) {
     const st = String(status || "").toLowerCase();
     if (st === "ok" || st === "active" || st === "enabled") return `<span class="pill pill-ok">OK</span>`;
@@ -228,7 +236,7 @@
       $("#auth-screen").classList.add("hidden");
       $("#app").classList.remove("hidden");
       toast(mode === "setup" ? "Password configurata!" : "Accesso effettuato.", "ok");
-      await loadTab("overview", true);
+      await loadTab("overview", false);
     } catch (e) {
       errBox.textContent = e.message;
       errBox.classList.remove("hidden");
@@ -451,7 +459,7 @@
         .map(
           (r) => `
           <tr>
-            <td class="mono">${esc(r.started_at || r.timestamp)}</td>
+            <td class="mono">${esc(fmtDate(r.started_at || r.timestamp))}</td>
             <td>${esc(r.mode === "prune" ? "Retention" : "Backup")}</td>
             <td>${statusPill(r.status)}</td>
             <td class="mono">${fmtDur(r.duration_sec)}</td>
@@ -538,7 +546,7 @@
 
         <div class="card mt-3">
           <div class="card-title">
-            <span>Ultime esecuzioni</span>
+            <span>Ultime esecuzioni reali${ov.skipped_total ? ` <span class="pill pill-muted">${ov.skipped_total} skip aggregati</span>` : ""}</span>
             <button class="btn btn-sm btn-ghost" id="ov-go-runs">Storico &amp; log →</button>
           </div>
           <div class="table-wrap">
@@ -614,7 +622,7 @@
                 </div>
                 <div class="row">
                   <button class="btn btn-sm btn-ghost" data-test-dest="${esc(d.id)}">Test connessione</button>
-                  ${d.type === "ssh" ? `<button class="btn btn-sm btn-ghost" data-sizes-dest="1">Calcola dimensioni</button>` : ""}
+                  ${d.type !== "rclone" ? `<button class="btn btn-sm btn-ghost" data-sizes-dest="1">Calcola dimensioni</button>` : ""}
                   ${
                     d.type !== "rclone"
                       ? `<button class="btn btn-sm ${d.expired_count > 0 ? "btn-warn" : "btn-ghost"}" data-prune-dest="${esc(d.id)}">
@@ -733,15 +741,20 @@
   // ---------------------------------------------------------------------------
   // TAB 3: Esecuzioni & Log
   // ---------------------------------------------------------------------------
-  async function loadRunsAndLogs(statusFilter = "") {
+  async function loadRunsAndLogs(mode = "real") {
     const panel = $("#tab-runs");
     panel.innerHTML = `<div class="card muted">Caricamento storico e log…</div>`;
     try {
+      let query = "limit=80";
+      if (mode === "real") query += "&exclude_skipped=1";
+      else if (mode && mode !== "all") query += `&status=${encodeURIComponent(mode)}`;
+
       const [runsRes, logsRes] = await Promise.all([
-        api(`runs?limit=80${statusFilter ? `&status=${encodeURIComponent(statusFilter)}` : ""}`),
+        api(`runs?${query}`),
         api(`logs?source=${state.logs.source}&lines=${state.logs.lines}&filter=${encodeURIComponent(state.logs.filter)}`),
       ]);
       state.runs = runsRes.runs;
+      const skippedTotal = runsRes.skipped_total || 0;
 
       const rows = (state.runs || [])
         .map((r, idx) => {
@@ -749,13 +762,22 @@
             .map((d) => `${d.name}: ${d.status}`)
             .join(" · ");
           const errCount = (r.errors || []).length;
+          const skipCnt = Number(r.skip_count || 1);
+          const pillHtml =
+            r.status === "skipped" && skipCnt > 1
+              ? `${statusPill(r.status)} <span class="pill pill-muted mono">×${skipCnt}</span>`
+              : statusPill(r.status);
+          let summary = errCount > 0 ? `${errCount} errori` : destText || r.message || "";
+          if (r.status === "skipped" && skipCnt > 1 && r.first_seen) {
+            summary = `${r.message || "Saltato"} (dal ${fmtDate(r.first_seen)} al ${fmtDate(r.started_at)})`;
+          }
           return `
             <tr>
-              <td class="mono small">${esc(r.started_at || r.timestamp)}</td>
+              <td class="mono small">${esc(fmtDate(r.started_at || r.timestamp))}</td>
               <td>${esc(r.mode === "prune" ? "Retention" : "Backup")}</td>
-              <td>${statusPill(r.status)}</td>
+              <td><div class="row">${pillHtml}</div></td>
               <td class="mono">${fmtDur(r.duration_sec)}</td>
-              <td class="small muted">${esc(errCount > 0 ? `${errCount} errori` : destText || r.message || "")}</td>
+              <td class="small muted">${esc(summary)}</td>
               <td><button class="btn btn-sm btn-ghost" data-run-detail="${idx}">Dettagli</button></td>
             </tr>`;
         })
@@ -766,10 +788,11 @@
           <div class="row-between">
             <h3 style="margin:0;">Storico esecuzioni</h3>
             <div class="row">
-              <button class="btn btn-sm ${statusFilter === "" ? "btn-primary" : "btn-ghost"}" data-rf="">Tutte</button>
-              <button class="btn btn-sm ${statusFilter === "ok" ? "btn-primary" : "btn-ghost"}" data-rf="ok">OK</button>
-              <button class="btn btn-sm ${statusFilter === "error" ? "btn-primary" : "btn-ghost"}" data-rf="error">Errori</button>
-              <button class="btn btn-sm ${statusFilter === "skipped" ? "btn-primary" : "btn-ghost"}" data-rf="skipped">Saltati</button>
+              <button class="btn btn-sm ${mode === "real" ? "btn-primary" : "btn-ghost"}" data-rf="real">Reali</button>
+              <button class="btn btn-sm ${mode === "ok" ? "btn-primary" : "btn-ghost"}" data-rf="ok">OK</button>
+              <button class="btn btn-sm ${mode === "error" ? "btn-primary" : "btn-ghost"}" data-rf="error">Errori</button>
+              <button class="btn btn-sm ${mode === "skipped" ? "btn-primary" : "btn-ghost"}" data-rf="skipped">Saltati (${skippedTotal})</button>
+              <button class="btn btn-sm ${mode === "all" ? "btn-primary" : "btn-ghost"}" data-rf="all">Tutte</button>
             </div>
           </div>
           <div class="table-wrap mt-2">
@@ -824,7 +847,8 @@
             .join("");
           showModal(
             `Esecuzione ${r.timestamp}`,
-            `<p>${statusPill(r.status)} · Avvio: <span class="mono">${esc(r.started_at)}</span> · Fine: <span class="mono">${esc(r.finished_at || "—")}</span> · Durata: <strong>${fmtDur(r.duration_sec)}</strong></p>
+            `<p>${statusPill(r.status)}${r.skip_count > 1 ? ` <span class="pill pill-muted mono">×${r.skip_count}</span>` : ""} · Avvio: <span class="mono">${esc(fmtDate(r.started_at))}</span> · Fine: <span class="mono">${esc(fmtDate(r.finished_at))}</span> · Durata: <strong>${fmtDur(r.duration_sec)}</strong></p>
+             ${r.skip_count > 1 && r.first_seen ? `<p class="tiny muted">Primo skip della serie: <span class="mono">${esc(fmtDate(r.first_seen))}</span> · Ultimo: <span class="mono">${esc(fmtDate(r.started_at))}</span></p>` : ""}
              <p class="muted small">${esc(r.message || "")}</p>
              ${destHtml ? `<h4>Destinazioni</h4><ul style="padding-left:18px;">${destHtml}</ul>` : ""}
              ${errHtml ? `<h4>Errori (${r.errors.length})</h4><div class="log-box" style="max-height:200px;">${errHtml}</div>` : ""}`,
@@ -1039,7 +1063,15 @@
             <div><label>BACKUP_PREFIX (dest. locali)</label><input type="text" id="cfg-prefix" class="mono" value="${esc(d.backup_prefix)}"></div>
             <div><label>MIN_INTERVAL_HOURS</label><input type="number" min="0" max="720" id="cfg-interval" value="${esc(d.min_interval_hours)}"></div>
             <div><label>MIN_UPTIME_MINUTES</label><input type="number" min="0" max="240" id="cfg-uptime" value="${esc(d.min_uptime_minutes)}"></div>
+            <div><label>SCHEDULE_WINDOW (es. 02:45-03:55)</label><input type="text" id="cfg-window" class="mono" value="${esc(d.schedule_window || "")}" placeholder="Vuoto = sempre consentito"></div>
+            <div><label>MAX_AGE_HOURS (catch-up / dead-man, 0=off)</label><input type="number" min="0" max="2160" id="cfg-max-age" value="${esc(d.max_age_hours ?? 0)}"></div>
             <div><label>LOG_FILE</label><input type="text" id="cfg-logfile" class="mono" value="${esc(d.log_file)}"></div>
+            <div class="form-full">
+              <label class="checkbox-row">
+                <input type="checkbox" id="cfg-ntp" ${d.require_time_sync !== false ? "checked" : ""}>
+                REQUIRE_TIME_SYNC (salta finché l'orologio non è sincronizzato via NTP)
+              </label>
+            </div>
             <div class="form-full">
               <label class="checkbox-row">
                 <input type="checkbox" id="cfg-self" ${d.backup_self ? "checked" : ""}>
@@ -1225,6 +1257,9 @@
       d.backup_prefix = $("#cfg-prefix").value.trim();
       d.min_interval_hours = Number($("#cfg-interval").value);
       d.min_uptime_minutes = Number($("#cfg-uptime").value);
+      d.schedule_window = $("#cfg-window").value.trim();
+      d.max_age_hours = Number($("#cfg-max-age").value);
+      d.require_time_sync = $("#cfg-ntp").checked;
       d.log_file = $("#cfg-logfile").value.trim();
       d.backup_self = $("#cfg-self").checked;
       d.promote_to_parent = parseLines("#cfg-promote");

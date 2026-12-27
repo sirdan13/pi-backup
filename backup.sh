@@ -248,7 +248,7 @@ prune_local_snapshots() {
 }
 
 write_run_record() {
-  local final_label="$1" mode="$2" skipped="${3:-false}"
+  local final_label="$1" mode="$2" skipped="${3:-false}" skip_reason="${4:-}"
   command -v python3 >/dev/null 2>&1 || return 0
   local end_epoch duration status
   end_epoch=$(date +%s)
@@ -267,20 +267,9 @@ write_run_record() {
   dest_json=$(printf '%s\n' "${DEST_RESULTS[@]:-}" | python3 -c 'import sys,json; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))' 2>/dev/null || echo "[]")
   errors_json=$(printf '%s\n' "${RUN_ERRORS[@]:-}" | python3 -c 'import sys,json; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))' 2>/dev/null || echo "[]")
 
-  python3 - "$RUNS_FILE" "$TIMESTAMP" "$RUN_START_ISO" "$(date -Iseconds)" "$duration" "$status" "$mode" "$final_label" "$dest_json" "$errors_json" <<'PY' 2>/dev/null || true
+  python3 - "$RUNS_FILE" "$TIMESTAMP" "$RUN_START_ISO" "$(date -Iseconds)" "$duration" "$status" "$mode" "$final_label" "$dest_json" "$errors_json" "$skip_reason" <<'PY' 2>/dev/null || true
 import json, os, sys
-path, ts, started, finished, dur, status, mode, label, dest_s, err_s = sys.argv[1:]
-rec = {
-    "timestamp": ts,
-    "started_at": started,
-    "finished_at": finished,
-    "duration_sec": int(dur),
-    "status": status,
-    "mode": mode,
-    "message": label,
-    "destinations": json.loads(dest_s),
-    "errors": json.loads(err_s),
-}
+path, ts, started, finished, dur, status, mode, label, dest_s, err_s, skip_reason = sys.argv[1:]
 lines = []
 if os.path.exists(path):
     try:
@@ -288,7 +277,47 @@ if os.path.exists(path):
             lines = [ln.rstrip("\n") for ln in f if ln.strip()]
     except OSError:
         lines = []
-lines.append(json.dumps(rec, ensure_ascii=False))
+
+# Coalescenza degli skip consecutivi con lo stesso motivo (evita flood nello storico)
+coalesced = False
+if status == "skipped" and lines:
+    try:
+        prev = json.loads(lines[-1])
+        if (
+            prev.get("status") == "skipped"
+            and prev.get("mode") == mode
+            and (prev.get("skip_reason") or prev.get("message")) == (skip_reason or label)
+        ):
+            prev["skip_count"] = int(prev.get("skip_count", 1)) + 1
+            prev.setdefault("first_seen", prev.get("started_at", started))
+            prev["started_at"] = started
+            prev["finished_at"] = finished
+            prev["timestamp"] = ts
+            prev["message"] = label
+            prev["skip_reason"] = skip_reason or label
+            lines[-1] = json.dumps(prev, ensure_ascii=False)
+            coalesced = True
+    except Exception:
+        coalesced = False
+
+if not coalesced:
+    rec = {
+        "timestamp": ts,
+        "started_at": started,
+        "finished_at": finished,
+        "duration_sec": int(dur),
+        "status": status,
+        "mode": mode,
+        "message": label,
+        "destinations": json.loads(dest_s),
+        "errors": json.loads(err_s),
+    }
+    if status == "skipped":
+        rec["skip_count"] = 1
+        rec["first_seen"] = started
+        rec["skip_reason"] = skip_reason or label
+    lines.append(json.dumps(rec, ensure_ascii=False))
+
 lines = lines[-200:]
 tmp = path + ".tmp"
 with open(tmp, "w", encoding="utf-8") as f:
@@ -296,6 +325,37 @@ with open(tmp, "w", encoding="utf-8") as f:
 os.chmod(tmp, 0o644)
 os.replace(tmp, path)
 PY
+}
+
+# Verifica se l'orologio di sistema è sincronizzato via NTP (graceful se non disponibile)
+is_time_synced() {
+  command -v timedatectl >/dev/null 2>&1 || return 0
+  local synced
+  synced=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo "")
+  [[ -z "$synced" || "$synced" == "yes" ]]
+}
+
+# Verifica se HH:MM corrente ricade nella finestra SCHEDULE_WINDOW (es. "02:45-03:55")
+in_schedule_window() {
+  local win="$1"
+  [[ -z "$win" ]] && return 0
+  if [[ ! "$win" =~ ^([0-1][0-9]|2[0-3]):([0-5][0-9])-([0-1][0-9]|2[0-3]):([0-5][0-9])$ ]]; then
+    log "ATTENZIONE: SCHEDULE_WINDOW non valida ('$win') — controllo finestra ignorato."
+    record_warn
+    return 0
+  fi
+  local start_m=$(( 10#${BASH_REMATCH[1]} * 60 + 10#${BASH_REMATCH[2]} ))
+  local end_m=$(( 10#${BASH_REMATCH[3]} * 60 + 10#${BASH_REMATCH[4]} ))
+  local now_h now_min now_m
+  now_h=$(date '+%H')
+  now_min=$(date '+%M')
+  now_m=$(( 10#$now_h * 60 + 10#$now_min ))
+  if (( start_m <= end_m )); then
+    (( now_m >= start_m && now_m <= end_m ))
+  else
+    # Finestra a cavallo di mezzanotte (es. 23:30-01:00)
+    (( now_m >= start_m || now_m <= end_m ))
+  fi
 }
 
 # =============================================================================
@@ -771,14 +831,26 @@ send_notification() {
 LAST_RUN_FILE="$STATE_DIR/.last_run"
 MIN_INTERVAL_HOURS="${MIN_INTERVAL_HOURS:-12}"
 MIN_UPTIME_MINUTES="${MIN_UPTIME_MINUTES:-15}"
+REQUIRE_TIME_SYNC="${REQUIRE_TIME_SYNC:-true}"
+SCHEDULE_WINDOW="${SCHEDULE_WINDOW:-}"
+MAX_AGE_HOURS="${MAX_AGE_HOURS:-0}"
 
 RUN_MODE="backup"
 [[ "$PRUNE_ONLY" == 1 ]] && RUN_MODE="prune"
 
-if [[ "$PRUNE_ONLY" != 1 && "${FORCE:-0}" != 1 ]] && (( $(cut -d. -f1 /proc/uptime) < MIN_UPTIME_MINUTES * 60 )); then
-  log "Sistema acceso da meno di ${MIN_UPTIME_MINUTES} min (avvio dopo reboot) — salto."
-  write_run_record "Saltato: uptime < ${MIN_UPTIME_MINUTES} min" "$RUN_MODE" true
-  exit 0
+# Guardie idempotenti (ordine: NTP sync -> uptime -> lock -> finestra/catch-up -> intervallo minimo)
+if [[ "$PRUNE_ONLY" != 1 && "${FORCE:-0}" != 1 ]]; then
+  if [[ "$REQUIRE_TIME_SYNC" == true ]] && ! is_time_synced; then
+    log "Orologio non ancora sincronizzato via NTP — salto."
+    write_run_record "Saltato: orologio non sincronizzato NTP" "$RUN_MODE" true "ntp_unsynced"
+    exit 0
+  fi
+
+  if (( $(cut -d. -f1 /proc/uptime) < MIN_UPTIME_MINUTES * 60 )); then
+    log "Sistema acceso da meno di ${MIN_UPTIME_MINUTES} min (avvio dopo reboot) — salto."
+    write_run_record "Saltato: uptime < ${MIN_UPTIME_MINUTES} min" "$RUN_MODE" true "low_uptime"
+    exit 0
+  fi
 fi
 
 exec 9>"$STATE_DIR/.backup.lock"
@@ -787,11 +859,32 @@ if ! flock -n 9; then
   exit 0
 fi
 
-if [[ "$PRUNE_ONLY" != 1 && "${FORCE:-0}" != 1 && -f "$LAST_RUN_FILE" ]]; then
-  age=$(( $(date +%s) - $(stat -c %Y "$LAST_RUN_FILE") ))
-  if (( age < MIN_INTERVAL_HOURS * 3600 )); then
-    log "Ultimo backup riuscito $((age / 60)) min fa (minimo ${MIN_INTERVAL_HOURS}h) — salto."
-    write_run_record "Saltato: intervallo < ${MIN_INTERVAL_HOURS}h" "$RUN_MODE" true
+if [[ "$PRUNE_ONLY" != 1 && "${FORCE:-0}" != 1 ]]; then
+  last_age=""
+  if [[ -f "$LAST_RUN_FILE" ]]; then
+    last_age=$(( $(date +%s) - $(stat -c %Y "$LAST_RUN_FILE") ))
+  fi
+
+  # Controllo finestra oraria con catch-up automatico se superato MAX_AGE_HOURS
+  if [[ -n "$SCHEDULE_WINDOW" ]] && ! in_schedule_window "$SCHEDULE_WINDOW"; then
+    if [[ "$MAX_AGE_HOURS" =~ ^[0-9]+$ && "$MAX_AGE_HOURS" -gt 0 ]]; then
+      if [[ -z "$last_age" || "$last_age" -gt $(( MAX_AGE_HOURS * 3600 )) ]]; then
+        log "Fuori finestra ($SCHEDULE_WINDOW), ma ultimo backup riuscito mancante o più vecchio di ${MAX_AGE_HOURS}h — eseguo catch-up."
+      else
+        log "Fuori finestra ($SCHEDULE_WINDOW) e ultimo backup riuscito $((last_age / 3600))h fa (max ${MAX_AGE_HOURS}h) — salto."
+        write_run_record "Saltato: fuori finestra (${SCHEDULE_WINDOW})" "$RUN_MODE" true "outside_window"
+        exit 0
+      fi
+    else
+      log "Fuori finestra ($SCHEDULE_WINDOW) — salto."
+      write_run_record "Saltato: fuori finestra (${SCHEDULE_WINDOW})" "$RUN_MODE" true "outside_window"
+      exit 0
+    fi
+  fi
+
+  if [[ -n "$last_age" ]] && (( last_age < MIN_INTERVAL_HOURS * 3600 )); then
+    log "Ultimo backup riuscito $((last_age / 60)) min fa (minimo ${MIN_INTERVAL_HOURS}h) — salto."
+    write_run_record "Saltato: intervallo < ${MIN_INTERVAL_HOURS}h" "$RUN_MODE" true "min_interval"
     exit 0
   fi
 fi
